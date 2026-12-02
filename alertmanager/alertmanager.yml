@@ -1,15 +1,51 @@
+# Alertmanager supports ${VAR} expansion when started with
+#   --config.expand-env=true
+# (already set in docker-compose.yml). Values come from .env.
+
 global:
   resolve_timeout: 5m
+  smtp_smarthost: "${SMTP_SMARTHOST}"
+  smtp_from: "${SMTP_FROM}"
+  smtp_auth_username: "${SMTP_AUTH_USERNAME}"
+  smtp_auth_password: "${SMTP_AUTH_PASSWORD}"
+  smtp_require_tls: true
 
 route:
-  group_by:
-    - alertname
-    - job
-    - instance
+  receiver: default
+  group_by: [alertname, instance]
   group_wait: 30s
   group_interval: 5m
-  repeat_interval: 3h
-  receiver: default-null
+  repeat_interval: 4h
+  routes:
+    - matchers: [severity="critical"]
+      receiver: critical
+      group_wait: 10s
+      repeat_interval: 1h
+    - matchers: [severity="info"]
+      receiver: default
+      repeat_interval: 24h
+
+inhibit_rules:
+  # If a node is down, do not also page for its CPU/disk/etc.
+  - source_matchers: [alertname="NodeDown"]
+    target_matchers: [severity=~"warning|info"]
+    equal: [instance]
+  # If a probe fails outright, suppress the latency alert for the same target.
+  - source_matchers: [alertname="EndpointDown"]
+    target_matchers: [alertname="EndpointSlow"]
+    equal: [instance]
 
 receivers:
-  - name: default-null
+  - name: default
+    webhook_configs:
+      - url: "${ALERT_WEBHOOK_URL}"
+        send_resolved: true
+
+  - name: critical
+    webhook_configs:
+      - url: "${ALERT_WEBHOOK_URL}"
+        send_resolved: true
+        max_alerts: 0
+    email_configs:
+      - to: "${ALERT_EMAIL_TO}"
+        send_resolved: true

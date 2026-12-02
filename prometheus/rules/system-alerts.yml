@@ -1,29 +1,105 @@
 groups:
-  - name: availability
+  - name: node-health
     rules:
-      - alert: TargetDown
-        expr: up == 0
+      - alert: NodeDown
+        expr: up{job="node"} == 0
         for: 3m
         labels:
           severity: critical
         annotations:
-          summary: "Prometheus target down"
-          description: "{{ $labels.job }} target {{ $labels.instance }} has been down for more than 3 minutes."
+          summary: "Node exporter unreachable on {{ $labels.instance }}"
+          description: "{{ $labels.instance }} has not been scraped for 3 minutes."
 
-      - alert: ProbeFailed
-        expr: probe_success == 0
-        for: 2m
+      - alert: NodeHighCPU
+        expr: 100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 85
+        for: 15m
         labels:
           severity: warning
         annotations:
-          summary: "Endpoint probe failed"
-          description: "Blackbox probe failed for {{ $labels.instance }}."
+          summary: "High CPU on {{ $labels.instance }}"
+          description: "CPU has been above 85% for 15 minutes (currently {{ printf \"%.1f\" $value }}%)."
 
-      - alert: PrometheusConfigReloadFailed
-        expr: prometheus_config_last_reload_successful == 0
+      - alert: NodeHighMemory
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 90
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High memory on {{ $labels.instance }}"
+          description: "Memory usage has been above 90% for 10 minutes (currently {{ printf \"%.1f\" $value }}%)."
+
+      - alert: NodeDiskFillingUp
+        expr: |
+          (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs"}
+            / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs"}) * 100 < 15
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Disk below 15% free on {{ $labels.instance }} ({{ $labels.mountpoint }})"
+          description: "{{ printf \"%.1f\" $value }}% free remaining."
+
+      - alert: NodeDiskWillFillIn4Hours
+        expr: |
+          predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs"}[6h], 4*3600) < 0
+        for: 30m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Disk on {{ $labels.instance }} ({{ $labels.mountpoint }}) predicted full in 4 hours"
+
+      - alert: NodeRebooted
+        expr: time() - node_boot_time_seconds < 600
+        for: 1m
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.instance }} rebooted"
+
+      - alert: NodeSwapInUse
+        expr: (node_memory_SwapTotal_bytes - node_memory_SwapFree_bytes) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} is swapping"
+
+  - name: probes-and-scrape
+    rules:
+      - alert: EndpointDown
+        expr: probe_success == 0
         for: 5m
         labels:
           severity: critical
         annotations:
-          summary: "Prometheus reload failed"
-          description: "Prometheus failed to reload its configuration."
+          summary: "Probe failing for {{ $labels.instance }}"
+          description: "Blackbox probe has failed for 5 minutes."
+
+      - alert: EndpointSlow
+        expr: probe_duration_seconds > 2
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Slow probe for {{ $labels.instance }}"
+          description: "Response time has exceeded 2s for 15 minutes."
+
+      - alert: TargetDown
+        expr: up == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Scrape target {{ $labels.instance }} ({{ $labels.job }}) is down"
+
+  - name: node-exporter-optional
+    rules:
+      # Only fires where the textfile or systemd collector is enabled; the
+      # "no data" case is silent because absent() has no series.
+      - alert: SystemdUnitFailed
+        expr: node_systemd_unit_state{state="failed"} == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Unit {{ $labels.name }} failed on {{ $labels.instance }}"

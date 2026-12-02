@@ -1,37 +1,54 @@
 server:
   http_listen_port: 9080
   grpc_listen_port: 0
+  log_level: warn
 
 positions:
-  filename: /tmp/positions.yaml
+  filename: /positions/positions.yaml
 
 clients:
   - url: http://loki:3100/loki/api/v1/push
+    batchwait: 1s
+    batchsize: 1048576
 
 scrape_configs:
-  - job_name: system
-    static_configs:
-      - targets:
-          - localhost
-        labels:
-          job: syslog
-          host: docker2
-          __path__: /var/log/syslog
+  # systemd journal of the host
+  - job_name: journal
+    journal:
+      max_age: 12h
+      labels:
+        job: systemd-journal
+    relabel_configs:
+      - source_labels: [__journal__systemd_unit]
+        target_label: unit
+      - source_labels: [__journal__hostname]
+        target_label: host
 
-  - job_name: containers
+  # plain log files under /var/log
+  - job_name: varlogs
     static_configs:
-      - targets:
-          - localhost
+      - targets: [localhost]
         labels:
-          job: docker
-          host: docker2
-          __path__: /var/lib/docker/containers/*/*.log
+          job: varlogs
+          host: ${HOSTNAME}
+          __path__: /var/log/*.log
+    pipeline_stages:
+      - match:
+          selector: '{job="varlogs"}'
+          stages:
+            - regex:
+                expression: '^(?P<ts>\w{3}\s+\d+\s\d{2}:\d{2}:\d{2})\s(?P<host>\S+)\s(?P<proc>\S+?)(\[\d+\])?:\s(?P<msg>.*)$'
 
-  - job_name: outdoor-ap
-    static_configs:
-      - targets:
-          - localhost
-        labels:
-          job: outdoor-ap
-          host: 10.0.85.17
-          __path__: /var/log/syslog/*outdoor*.log
+  # container logs discovered from the Docker socket
+  - job_name: docker
+    docker_sd_configs:
+      - host: unix:///var/run/docker.sock
+        refresh_interval: 15s
+    relabel_configs:
+      - source_labels: ['__meta_docker_container_name']
+        regex: '/(.*)'
+        target_label: container
+      - source_labels: ['__meta_docker_container_log_stream']
+        target_label: stream
+      - source_labels: ['__meta_docker_container_label_com_docker_compose_service']
+        target_label: service

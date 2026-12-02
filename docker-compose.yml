@@ -1,380 +1,242 @@
 name: monitoring
 
+# Optional services are grouped by profile so a small install only runs what
+# it needs:
+#   docker compose up -d                      # core: prometheus, alertmanager,
+#                                             #   node_exporter, blackbox, loki,
+#                                             #   promtail, grafana
+#   docker compose --profile metrics up -d    # + influxdb, telegraf
+#   docker compose --profile db up -d         # + mysqld_exporter
+#   docker compose --profile status up -d     # + uptime-kuma
+#   docker compose --profile speedtest up -d  # + speedtest-tracker
+#   docker compose --profile syslog up -d     # + central rsyslog collector
+
+networks:
+  monitoring:
+    name: ${MONITORING_NETWORK:-monitoring}
+
+volumes:
+  prometheus_data:
+  alertmanager_data:
+  loki_data:
+  grafana_data:
+  influxdb_data:
+  influxdb_config:
+  uptime_kuma_data:
+  speedtest_data:
+  syslog_data:
+
 services:
-  db:
-    image: mariadb:10
-    container_name: librenms_db
-    env_file:
-      - ./env.env
-    command:
-      - mysqld
-      - --innodb-file-per-table=1
-      - --lower-case-table-names=0
-      - --character-set-server=utf8mb4
-      - --collation-server=utf8mb4_unicode_ci
-    volumes:
-      - db_data:/var/lib/mysql
-    restart: unless-stopped
-
-  db-init:
-    image: mariadb:10
-    container_name: librenms_db_init
-    env_file:
-      - ./env.env
-    depends_on:
-      - db
-    command: >
-      sh -c "
-      until mariadb -h db -uroot -p$${MARIADB_ROOT_PASSWORD} -e 'SELECT 1' >/dev/null 2>&1; do
-        sleep 2;
-      done;
-      mariadb -h db -uroot -p$${MARIADB_ROOT_PASSWORD} -e
-      \"CREATE DATABASE IF NOT EXISTS $${GRAFANA_DATABASE} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-      CREATE USER IF NOT EXISTS '$${GRAFANA_USER}'@'%' IDENTIFIED BY '$${GRAFANA_PASSWORD}';
-      GRANT ALL PRIVILEGES ON $${GRAFANA_DATABASE}.* TO '$${GRAFANA_USER}'@'%';
-      FLUSH PRIVILEGES;\" 
-      "
-    restart: "no"
-
-  redis:
-    image: redis:7.2-alpine
-    container_name: librenms_redis
-    env_file:
-      - ./env.env
-    restart: unless-stopped
-
-  msmtpd:
-    image: crazymax/msmtpd:latest
-    container_name: librenms_msmtpd
-    env_file:
-      - ./env.env
-    restart: unless-stopped
-
-  librenms:
-    image: librenms/librenms:latest
-    container_name: librenms
-    hostname: librenms
-    cap_add:
-      - NET_ADMIN
-      - NET_RAW
-    env_file:
-      - ./env.env
-    depends_on:
-      - db
-      - redis
-      - msmtpd
-    ports:
-      - "8000:8000"
-    volumes:
-      - librenms_data:/data
-    restart: unless-stopped
-
-  dispatcher:
-    image: librenms/librenms:latest
-    container_name: librenms_dispatcher
-    hostname: librenms-dispatcher
-    cap_add:
-      - NET_ADMIN
-      - NET_RAW
-    env_file:
-      - ./env.env
-    depends_on:
-      - librenms
-      - redis
-    environment:
-      - SIDECAR_DISPATCHER=1
-    volumes:
-      - librenms_data:/data
-    restart: unless-stopped
-
-  syslogng:
-    image: librenms/librenms:latest
-    container_name: librenms_syslogng
-    hostname: librenms-syslogng
-    cap_add:
-      - NET_ADMIN
-      - NET_RAW
-    env_file:
-      - ./env.env
-    depends_on:
-      - librenms
-      - redis
-    environment:
-      - SIDECAR_SYSLOGNG=1
-    ports:
-      - "514:514/tcp"
-      - "514:514/udp"
-    volumes:
-      - librenms_data:/data
-    restart: unless-stopped
-
-  snmptrapd:
-    image: librenms/librenms:latest
-    container_name: librenms_snmptrapd
-    hostname: librenms-snmptrapd
-    cap_add:
-      - NET_ADMIN
-      - NET_RAW
-    env_file:
-      - ./env.env
-    depends_on:
-      - librenms
-      - redis
-    environment:
-      - SIDECAR_SNMPTRAPD=1
-    ports:
-      - "162:162/tcp"
-      - "162:162/udp"
-    volumes:
-      - librenms_data:/data
-    restart: unless-stopped
-
+  # ---------------------------------------------------------------- metrics --
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:${PROMETHEUS_VERSION:-v2.53.0}
     container_name: prometheus
-    platform: linux/arm64
-    env_file:
-      - ./env.env
-    depends_on:
-      - alertmanager
-      - blackbox_exporter
-      - cadvisor
-      - node_exporter
-      - redis_exporter
-      - snmp_exporter
-      - ping_exporter
-      - process_exporter
-      - tailscale_exporter
-    ports:
-      - "9090:9090"
-    volumes:
-      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./prometheus/rules:/etc/prometheus/rules:ro
-      - prometheus_data:/prometheus
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
-      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-30d}
       - --web.enable-lifecycle
-    restart: unless-stopped
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
+      - ./prometheus/targets:/etc/prometheus/targets:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:9090:9090"
+    networks: [monitoring]
 
   alertmanager:
-    image: prom/alertmanager:latest
+    image: prom/alertmanager:${ALERTMANAGER_VERSION:-v0.27.0}
     container_name: alertmanager
-    platform: linux/arm64
-    ports:
-      - "9093:9093"
-    volumes:
-      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
-      - alertmanager_data:/alertmanager
+    restart: unless-stopped
     command:
       - --config.file=/etc/alertmanager/alertmanager.yml
       - --storage.path=/alertmanager
-    restart: unless-stopped
+      - --config.expand-env=true
+    environment:
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO}
+      SMTP_SMARTHOST: ${SMTP_SMARTHOST}
+      SMTP_FROM: ${SMTP_FROM}
+      SMTP_AUTH_USERNAME: ${SMTP_AUTH_USERNAME}
+      SMTP_AUTH_PASSWORD: ${SMTP_AUTH_PASSWORD}
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:9093:9093"
+    networks: [monitoring]
 
   node_exporter:
-    image: prom/node-exporter:latest
+    image: prom/node-exporter:${NODE_EXPORTER_VERSION:-v1.8.2}
     container_name: node_exporter
-    platform: linux/arm64
-    ports:
-      - "9100:9100"
-    volumes:
-      - /proc:/host/proc:ro
-      - /sys:/host/sys:ro
-      - /:/rootfs:ro
+    restart: unless-stopped
+    pid: host
+    network_mode: host
     command:
-      - --path.procfs=/host/proc
-      - --path.rootfs=/rootfs
-      - --path.sysfs=/host/sys
-      - --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($|/)
-    restart: unless-stopped
-
-  cadvisor:
-    image: gcr.io/cadvisor/cadvisor:v0.49.1
-    container_name: cadvisor
-    platform: linux/arm64
-    ports:
-      - "8080:8080"
-    volumes:
-      - /:/rootfs:ro
-      - /var/run:/var/run:ro
-      - /sys:/sys:ro
-      - /var/lib/docker:/var/lib/docker:ro
-      - /dev/disk:/dev/disk:ro
-    privileged: true
-    restart: unless-stopped
+      - --path.procfs=/hostfs/proc
+      - --path.sysfs=/hostfs/sys
+      - --path.rootfs=/hostfs
+      # Adjust the filesystem exclusions to your layout; these are common ones.
+      - --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|run|boot)($$|/)
 
   blackbox_exporter:
-    image: prom/blackbox-exporter:latest
+    image: prom/blackbox-exporter:${BLACKBOX_EXPORTER_VERSION:-v0.25.0}
     container_name: blackbox_exporter
-    platform: linux/arm64
-    ports:
-      - "9115:9115"
-    volumes:
-      - ./blackbox/blackbox.yml:/etc/blackbox_exporter/config.yml:ro
+    restart: unless-stopped
     command:
-      - --config.file=/etc/blackbox_exporter/config.yml
-    restart: unless-stopped
-
-  influxdb:
-    image: influxdb:2
-    container_name: influxdb
-    platform: linux/arm64
-    env_file:
-      - ./env.env
-    ports:
-      - "8086:8086"
+      - --config.file=/config/blackbox.yml
     volumes:
-      - influxdb_data:/var/lib/influxdb2
-    restart: unless-stopped
-
-  grafana:
-    image: grafana/grafana-enterprise:latest
-    container_name: grafana
-    platform: linux/arm64
-    env_file:
-      - ./env.env
-    depends_on:
-      db:
-        condition: service_started
-      db-init:
-        condition: service_completed_successfully
-      prometheus:
-        condition: service_started
-      alertmanager:
-        condition: service_started
-      influxdb:
-        condition: service_started
-      loki:
-        condition: service_started
+      - ./blackbox/blackbox.yml:/config/blackbox.yml:ro
     ports:
-      - "3000:3000"
-    volumes:
-      - grafana_data:/var/lib/grafana
-      - ./grafana/provisioning:/etc/grafana/provisioning:ro
-    restart: unless-stopped
+      - "${BIND_ADDRESS:-127.0.0.1}:9115:9115"
+    networks: [monitoring]
 
-  grafana-image-renderer:
-    image: grafana/grafana-image-renderer:latest
-    container_name: grafana-image-renderer
-    platform: linux/arm64
-    environment:
-      - ENABLE_METRICS=true
-    ports:
-      - "8081:8081"
-    restart: unless-stopped
-
-  redis_exporter:
-    image: oliver006/redis_exporter:latest
-    container_name: redis_exporter
-    platform: linux/arm64
-    ports:
-      - "9121:9121"
-    environment:
-      - REDIS_ADDR=redis://librenms_redis:6379
-    restart: unless-stopped
-
-  snmp_exporter:
-    image: prom/snmp-exporter:latest
-    container_name: snmp_exporter
-    platform: linux/arm64
-    ports:
-      - "9116:9116"
-    volumes:
-      - ./snmp/snmp.yml:/etc/snmp_exporter/snmp.yml:ro
-    command:
-      - --config.file=/etc/snmp_exporter/snmp.yml
-    restart: unless-stopped
-
-  ping_exporter:
-    image: facelinemark/ping_exporter:latest
-    container_name: ping_exporter
-    platform: linux/arm64
-    ports:
-      - "9273:9273"
-    volumes:
-      - ./ping/ping.yml:/etc/ping_exporter/config.yml:ro
-    command:
-      - --config.file=/etc/ping_exporter/config.yml
-    restart: unless-stopped
-
-  process_exporter:
-    image: ncabatoff/process-exporter:latest
-    container_name: process_exporter
-    platform: linux/arm64
-    ports:
-      - "9256:9256"
-    volumes:
-      - /proc:/host/proc:ro
-      - ./process/process.yml:/etc/process_exporter/config.yml:ro
-    command:
-      - --procfs=/host/proc
-      - --config.file=/etc/process_exporter/config.yml
-    restart: unless-stopped
-
-  speedtest_exporter:
-    image: miguelsilva/speedtest_exporter:latest
-    container_name: speedtest_exporter
-    platform: linux/arm64
-    ports:
-      - "9430:9430"
-    environment:
-      - SPEEDTEST_SERVER=0
-      - SPEEDTEST_INTERVAL=3600
-    restart: unless-stopped
-
-  tailscale_exporter:
-    image: mzfr/tailscale-exporter:latest
-    container_name: tailscale_exporter
-    platform: linux/arm64
-    ports:
-      - "9184:9184"
-    environment:
-      - TAILSCALE_API_KEY=${TAILSCALE_API_KEY}
-      - TAILSCALE_TAILNET=${TAILSCALE_TAILNET}
-    volumes:
-      - /var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock:ro
-    restart: unless-stopped
-
+  # ---------------------------------------------------------------- logging --
   loki:
-    image: grafana/loki:latest
+    image: grafana/loki:${LOKI_VERSION:-3.2.0}
     container_name: loki
-    platform: linux/arm64
-    ports:
-      - "3100:3100"
+    restart: unless-stopped
+    command: -config.file=/etc/loki/local-config.yaml
     volumes:
       - ./loki/loki.yml:/etc/loki/local-config.yaml:ro
       - loki_data:/loki
-    command: -config.file=/etc/loki/local-config.yaml
-    restart: unless-stopped
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:3100:3100"
+    networks: [monitoring]
 
   promtail:
-    image: grafana/promtail:latest
+    image: grafana/promtail:${PROMTAIL_VERSION:-3.2.0}
     container_name: promtail
-    platform: linux/arm64
+    restart: unless-stopped
+    command: -config.file=/etc/promtail/config.yml
     volumes:
       - ./promtail/promtail.yml:/etc/promtail/config.yml:ro
       - /var/log:/var/log:ro
-      - /var/lib/docker/containers:/var/lib/docker/containers:ro
-    command: -config.file=/etc/promtail/config.yml
-    restart: unless-stopped
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./promtail/positions:/positions
+    networks: [monitoring]
 
-  uptime-kuma:
-    image: louislam/uptime-kuma:latest
-    container_name: uptime-kuma
-    platform: linux/arm64
+  # -------------------------------------------------------------- dashboard --
+  grafana:
+    image: grafana/grafana:${GRAFANA_VERSION:-11.3.0}
+    container_name: grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_ROOT_URL: ${GRAFANA_ROOT_URL:-http://localhost:3000}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      INFLUXDB_TOKEN: ${INFLUXDB_TOKEN}
+      INFLUXDB_ORG: ${INFLUXDB_ORG:-homelab}
+      INFLUXDB_BUCKET: ${INFLUXDB_BUCKET:-telegraf}
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
     ports:
-      - "3001:3001"
+      - "${BIND_ADDRESS:-127.0.0.1}:3000:3000"
+    networks: [monitoring]
+
+  # ----------------------------------------------------------------- influx --
+  influxdb:
+    image: influxdb:${INFLUXDB_VERSION:-2.7}
+    container_name: influxdb
+    restart: unless-stopped
+    profiles: ["metrics"]
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: ${INFLUXDB_ADMIN_USER:-admin}
+      DOCKER_INFLUXDB_INIT_PASSWORD: ${INFLUXDB_ADMIN_PASSWORD}
+      DOCKER_INFLUXDB_INIT_ORG: ${INFLUXDB_ORG:-homelab}
+      DOCKER_INFLUXDB_INIT_BUCKET: ${INFLUXDB_BUCKET:-telegraf}
+      DOCKER_INFLUXDB_INIT_RETENTION: ${INFLUXDB_RETENTION:-30d}
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUXDB_TOKEN}
+    volumes:
+      - influxdb_data:/var/lib/influxdb2
+      - influxdb_config:/etc/influxdb2
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:8086:8086"
+    networks: [monitoring]
+
+  telegraf:
+    image: telegraf:${TELEGRAF_VERSION:-1.32}
+    container_name: telegraf
+    restart: unless-stopped
+    profiles: ["metrics"]
+    user: root
+    environment:
+      INFLUX_URL: http://influxdb:8086
+      INFLUX_TOKEN: ${INFLUXDB_TOKEN}
+      INFLUX_ORG: ${INFLUXDB_ORG:-homelab}
+      INFLUX_BUCKET: ${INFLUXDB_BUCKET:-telegraf}
+      UPSD_HOST: ${UPSD_HOST:-}
+      UPSD_PORT: ${UPSD_PORT:-3493}
+      UPSD_USERNAME: ${UPSD_USERNAME:-telegraf}
+      UPSD_PASSWORD: ${UPSD_PASSWORD:-}
+      HOST_PROC: /hostfs/proc
+      HOST_SYS: /hostfs/sys
+      HOST_ETC: /hostfs/etc
+      HOST_VAR: /hostfs/var
+      HOST_RUN: /hostfs/run
+      HOST_MOUNT_PREFIX: /hostfs
+    volumes:
+      - ./influxdb/telegraf.conf:/etc/telegraf/telegraf.conf:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /:/hostfs:ro
+    depends_on:
+      - influxdb
+    networks: [monitoring]
+
+  # ------------------------------------------------------------------- mine --
+  mysqld_exporter:
+    image: prom/mysqld-exporter:${MYSQLD_EXPORTER_VERSION:-v0.15.0}
+    container_name: mysqld_exporter
+    restart: unless-stopped
+    profiles: ["db"]
+    environment:
+      DATA_SOURCE_NAME: ${MYSQL_EXPORTER_DSN}
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:9104:9104"
+    networks: [monitoring]
+
+  # ---------------------------------------------------------------- extras ---
+  uptime-kuma:
+    image: louislam/uptime-kuma:${UPTIME_KUMA_VERSION:-1.23.16}
+    container_name: uptime-kuma
+    restart: unless-stopped
+    profiles: ["status"]
     volumes:
       - uptime_kuma_data:/app/data
-    restart: unless-stopped
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${UPTIME_KUMA_PORT:-3001}:3001"
 
-volumes:
-  db_data:
-  librenms_data:
-  prometheus_data:
-  alertmanager_data:
-  influxdb_data:
-  grafana_data:
-  loki_data:
-  uptime_kuma_data:
+  speedtest-tracker:
+    image: lscr.io/linuxserver/speedtest-tracker:${SPEEDTEST_TRACKER_VERSION:-latest}
+    container_name: speedtest-tracker
+    restart: unless-stopped
+    profiles: ["speedtest"]
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Etc/UTC}
+      APP_KEY: ${SPEEDTEST_APP_KEY}
+      SPEEDTEST_SCHEDULE: "0 */6 * * *"
+    volumes:
+      - speedtest_data:/config
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:8288:80"
+
+  syslog:
+    build: ./syslog
+    container_name: syslog
+    restart: unless-stopped
+    profiles: ["syslog"]
+    volumes:
+      - syslog_data:/var/log/remote
+    ports:
+      - "${SYSLOG_BIND_ADDRESS:-0.0.0.0}:514:514/udp"
+      - "${SYSLOG_BIND_ADDRESS:-0.0.0.0}:514:514/tcp"

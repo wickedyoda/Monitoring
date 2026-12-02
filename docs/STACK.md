@@ -1,171 +1,94 @@
-# Monitoring Stack Architecture
+# Stack Architecture
 
-## Overview
+## Components
 
-The WickedYoda homelab monitoring stack is a unified observability platform running on docker2. It combines network monitoring, metrics collection, log aggregation, and visualization in a single Docker Compose deployment.
+### Collection
 
-## Data Flow
+**node_exporter** (`network_mode: host`, `pid: host`) reads the host's `/proc`, `/sys`
+and root filesystem through `/hostfs`. It exposes CPU, memory, disk, filesystem,
+network and load metrics on `:9100`.
 
-```
-Network Devices (SNMP/ICMP/HTTP probes)
-    │
-    ├─► LibreNMS ──► MariaDB
-    │
-    ├─► Prometheus ◄── Exporters (node, cAdvisor, redis, snmp, ping, process, speedtest, tailscale)
-    │       │
-    │       ├─► Alertmanager ──► Email/SMTP
-    │       │
-    │       └─► Grafana ◄── InfluxDB
-    │               │
-    │               └─► Loki ◄── Promtail
-    │
-    └─► Uptime Kuma ──► Notifications
-```
+**blackbox_exporter** answers Prometheus probes (`/probe?target=…&module=…`). Modules
+in [`blackbox/blackbox.yml`](../blackbox/blackbox.yml) cover HTTP, TCP, ICMP, DNS and
+an SSH-banner check. Modules are cheap to add; a probe costs one scrape.
 
-## Service Dependencies
+**mysqld_exporter** (profile `db`) connects with `MYSQL_EXPORTER_DSN` and exposes
+`mysql_*` metrics on `:9104`.
 
-```
-db ──► db-init ──► (creates grafana database)
-  │
-  ├─► librenms ──► dispatcher
-  │       │
-  │       └─► syslogng
-  │       └─► snmptrapd
-  │
-  ├─► redis ──► librenms, dispatcher
-  │       │
-  │       └─► redis_exporter
-  │
-  ├─► prometheus ◄── all exporters
-  │       │
-  │       └─► alertmanager
-  │       └─► grafana
-  │
-  ├─► influxdb ──► grafana
-  │
-  ├─► loki ──► grafana
-  │       └─► promtail
-  │
-  └─► uptime-kuma
-```
+**Telegraf** (profile `metrics`) pushes host, container and UPS metrics into InfluxDB
+every 10 seconds. It is the path for anything Prometheus cannot scrape.
 
-## Network Topology
+### Storage
 
-```
-Internet
-    │
-    ▼
-Flint4 (10.0.84.1)
-    │
-    ├─► Dell N3048P (10.0.85.31)
-    │       ├─► Outdoor-AP (10.0.85.17)
-    │       ├─► NAS (10.0.85.10)
-    │       ├─► rasp1 (10.0.85.11)
-    │       └─► [ports 13-24: VLAN1 access]
-    │
-    ├─► docker2 (100.117.162.55) ◄── MONITORING STACK
-    ├─► serv1 (100.76.68.53)
-    ├─► serv2 (100.111.145.66)
-    ├─► recipe (100.125.168.30)
-    └─► problem-child (100.86.100.18)
-```
+**Prometheus** keeps its own TSDB for `PROMETHEUS_RETENTION` (default 30d) in the
+`prometheus_data` volume. It evaluates rules every 15s and fires to Alertmanager.
 
-## Storage Layout
+**InfluxDB v2** stores Telegraf's measurements in one bucket with a retention policy.
+Measurements are cheap to add and do not require a restart of anything.
 
-| Volume | Container | Purpose | Retention |
-|--------|-----------|---------|-----------|
-| db_data | MariaDB | LibreNMS + Grafana DB | Persistent |
-| librenms_data | LibreNMS | RRD, logs, configs | Persistent |
-| prometheus_data | Prometheus | TSDB metrics | 15 days |
-| alertmanager_data | Alertmanager | Alert state | Persistent |
-| influxdb_data | InfluxDB | Time-series metrics | Persistent |
-| grafana_data | Grafana | Dashboards, settings | Persistent |
-| loki_data | Loki | Log chunks + index | 7 days |
-| uptime_kuma_data | Uptime Kuma | Status pages, history | Persistent |
+**Loki** stores logs as compressed chunks on the local filesystem with 30-day
+retention enforced by its compactor.
 
-## Port Map
+### Presentation
 
-| Port | Protocol | Service | External Access |
-|------|----------|---------|-----------------|
-| 3000 | TCP | Grafana | Yes |
-| 3001 | TCP | Uptime Kuma | Yes |
-| 8000 | TCP | LibreNMS | Yes |
-| 8080 | TCP | cAdvisor | No (internal) |
-| 8081 | TCP | Grafana Image Renderer | No (internal) |
-| 8086 | TCP | InfluxDB | Yes |
-| 9090 | TCP | Prometheus | No (internal) |
-| 9093 | TCP | Alertmanager | No (internal) |
-| 9100 | TCP | Node Exporter | No (internal) |
-| 9115 | TCP | Blackbox Exporter | No (internal) |
-| 9116 | TCP | SNMP Exporter | No (internal) |
-| 9121 | TCP | Redis Exporter | No (internal) |
-| 9184 | TCP | Tailscale Exporter | No (internal) |
-| 9256 | TCP | Process Exporter | No (internal) |
-| 9273 | TCP | Ping Exporter | No (internal) |
-| 9430 | TCP | SpeedTest Exporter | No (internal) |
-| 162 | TCP/UDP | SNMP Trap Daemon | Yes |
-| 514 | TCP/UDP | Syslog-NG | Yes |
+**Grafana** is provisioned from `grafana/provisioning`: datasources (Prometheus
+default, Loki, InfluxDB) and dashboards staged from
+`grafana/provisioning/dashboards/json`. Provisioned dashboards can still be edited in
+the UI; edits are not written back to disk.
 
-## Monitoring Coverage
+**Uptime Kuma** (profile `status`) is a separate status page for humans. It duplicates
+some blackbox coverage on purpose: one answers "is it up right now" for people, the
+other drives alerting and history for machines.
 
-### Network Devices
-- SNMP polling via LibreNMS + snmp_exporter
-- ICMP ping via ping_exporter
-- HTTP/TCP probes via blackbox_exporter
-- Device types: routers, switches, APs, NAS, servers
+### Alerting
 
-### Hosts
-- Node exporter: CPU, memory, disk, network
-- cAdvisor: container metrics
-- Process exporter: running services
-
-### Applications
-- LibreNMS: network health
-- Redis: cache hit rate, memory, connections
-- MariaDB: queries, connections, slow queries
-- InfluxDB: write/query throughput, bucket sizes
-- Grafana: dashboard load, API health
-
-### Tailnet
-- Peer latency
-- Connection status
-- Device count
+**Alertmanager** receives alerts from Prometheus, groups them by `alertname` +
+`instance`, inhibits related noise (a down node suppresses its own CPU/disk alerts),
+and delivers to a webhook and optionally email.
 
 ### Logs
-- System logs
-- Docker container logs
-- LibreNMS application logs
-- Outdoor-AP syslog (via host mount)
 
-## Alerting Flow
+**Promtail** reads the systemd journal, `/var/log/*.log`, and container logs discovered
+through the Docker socket, labels them, and pushes to Loki.
+
+**rsyslog** (profile `syslog`) is a central collector for devices that only speak
+syslog — routers, switches, appliances. It writes one file per sending hostname plus a
+combined log.
+
+## Data flow
 
 ```
-Event detected
-    │
-    ├─► Prometheus rule fires
-    │       │
-    │       └─► Alertmanager
-    │               │
-    │               ├─► Email (via msmtpd)
-    │               ├─► Discord webhook
-    │               └─► Gotify push
-    │
-    └─► Uptime Kuma
-            │
-            └─► Gotify / Discord / Telegram / Email
+scrape (pull)        node_exporter ─┐
+                     blackbox      ─┼─► Prometheus ─► rules ─► Alertmanager ─► webhook/email
+                     mysqld_exp    ─┘        │
+                                              ▼
+                                           Grafana
+                                              ▲
+push                 Telegraf ─► InfluxDB ─────┤
+                     Promtail ─► Loki ─────────┘
 ```
 
-## Scaling Notes
+## Ports and exposure
 
-- Prometheus retention: 15 days (configurable via `--storage.tsdb.retention.time`)
-- Loki retention: 7 days (configurable in `loki/loki.yml`)
-- InfluxDB: persistent, no built-in retention policy by default
-- MariaDB: persistent, configure `innodb_file_per_table` for better space management
+Every published port defaults to `${BIND_ADDRESS}` = `127.0.0.1`. The stack is meant to
+sit behind a reverse proxy (with TLS and auth) or a VPN. Only the syslog listener
+defaults to `0.0.0.0`, because routers must reach it — bind it to a LAN interface and
+firewall it.
 
-## Security
+`node_exporter` uses host networking because it must see the host's interfaces and
+mounts; it publishes nothing.
 
-- No external auth on Prometheus/Alertmanager (internal only)
-- Grafana: admin auth required, signup disabled
-- InfluxDB: token-based auth
-- SNMP: v2c community string in `env.env`
-- All other exporters: no auth (internal Docker network)
+## Resource expectations
+
+For a household-sized estate (tens of hosts, tens of containers):
+
+| Service | Typical memory | Typical disk |
+|---|---|---|
+| Prometheus | 300–800 MB | ~1–2 GB / 30d per 50 series-heavy targets |
+| Loki | 150–300 MB | depends on log volume; 30d retention |
+| Grafana | 150–250 MB | < 100 MB |
+| InfluxDB | 200–400 MB | ~1 GB / 30d at 10s resolution |
+| Others | < 100 MB each | negligible |
+
+Prometheus disk grows with **series count**, not sample rate alone. Keep label
+cardinality low: never put a request ID, container ID or user value in a label.
