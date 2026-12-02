@@ -2,13 +2,13 @@ global:
   scrape_interval: 15s
   evaluation_interval: 15s
   external_labels:
-    monitoring_stack: unified
+    # Shown on every series and alert; change to suit your site.
+    site: homelab
 
 alerting:
   alertmanagers:
     - static_configs:
-        - targets:
-            - alertmanager:9093
+        - targets: ["alertmanager:9093"]
 
 rule_files:
   - /etc/prometheus/rules/*.yml
@@ -16,67 +16,36 @@ rule_files:
 scrape_configs:
   - job_name: prometheus
     static_configs:
-      - targets:
-          - prometheus:9090
+      - targets: ["localhost:9090"]
 
-  - job_name: alertmanager
-    static_configs:
-      - targets:
-          - alertmanager:9093
+  # Node exporter targets live in targets/nodes.yml (copy the .example file).
+  # Editing that file needs no reload of the scrape config: Prometheus re-reads
+  # file_sd targets on its own.
+  - job_name: node
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/nodes.yml"]
 
-  - job_name: node_exporter
-    static_configs:
-      - targets:
-          - node_exporter:9100
-
-  - job_name: cadvisor
-    static_configs:
-      - targets:
-          - cadvisor:8080
-
-  - job_name: blackbox_exporter
-    static_configs:
-      - targets:
-          - blackbox_exporter:9115
-
-  - job_name: http_probes
+  # HTTP/TCP/ICMP probes. Targets are URLs or host:port strings.
+  - job_name: blackbox
     metrics_path: /probe
     params:
-      module:
-        - http_2xx
-    static_configs:
-      - targets:
-          - http://librenms:8000
-          - http://grafana:3000/login
-          - http://influxdb:8086/health
-          - http://prometheus:9090/-/ready
+      module: [http_2xx]
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/blackbox.yml"]
     relabel_configs:
-      - source_labels:
-          - __address__
+      - source_labels: [__address__]
         target_label: __param_target
-      - source_labels:
-          - __param_target
+      - source_labels: [__param_target]
         target_label: instance
       - target_label: __address__
         replacement: blackbox_exporter:9115
 
-  - job_name: tcp_probes
-    metrics_path: /probe
-    params:
-      module:
-        - tcp_connect
-    static_configs:
-      - targets:
-          - syslogng:514
-          - snmptrapd:162
-          - db:3306
-          - redis:6379
-    relabel_configs:
-      - source_labels:
-          - __address__
-        target_label: __param_target
-      - source_labels:
-          - __param_target
-        target_label: instance
-      - target_label: __address__
-        replacement: blackbox_exporter:9115
+  # Optional: enable with the "db" compose profile.
+  # - job_name: mysql
+  #   static_configs:
+  #     - targets: ["mysqld_exporter:9104"]
+
+  # Optional: Docker daemon metrics (add "metrics-addr" to daemon.json first).
+  # - job_name: docker
+  #   static_configs:
+  #     - targets: ["host.docker.internal:9323"]

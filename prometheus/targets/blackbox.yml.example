@@ -1,0 +1,9 @@
+# Copy to targets/blackbox.yml. Prometheus re-reads this file automatically.
+# Each entry is a URL (http) or host:port (tcp/icmp) that blackbox probes.
+- targets:
+    - https://example.com
+    - https://app.example.internal
+    - http://192.0.2.10:9090/-/healthy
+  labels:
+    env: homelab
+    probe: http

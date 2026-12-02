@@ -1,185 +1,93 @@
 # Getting Started
 
-## Prerequisites
+## 1. Prerequisites
 
-- Docker Engine 20.10+ on docker2 (ARM64)
-- Docker Compose v2+
-- Tailscale installed on docker2 (for tailscale_exporter)
-- SNMP community string configured on all network devices
+- Docker Engine 24+ with the Compose plugin (`docker compose version`)
+- A host with ~2 GB RAM free for the core stack
+- Reachability from this host to every machine whose `node_exporter` you will scrape
+  (TCP 9100), and from Prometheus to the probe targets
 
-## Step 1: Clone the Repository
+## 2. Configure
 
 ```bash
-git clone https://github.com/wickedyoda/Monitoring.git
-cd Monitoring
+cp .env.example .env
 ```
 
-## Step 2: Configure Environment
+Set at minimum:
+
+- `GRAFANA_ADMIN_PASSWORD`
+- `INFLUXDB_ADMIN_PASSWORD` and `INFLUXDB_TOKEN` (only with the `metrics` profile)
+- `ALERT_WEBHOOK_URL` (anything that accepts a JSON POST)
+
+Generate a strong InfluxDB token instead of inventing one:
 
 ```bash
-# Copy the example env file
-cp env.env.example env.env
-
-# Edit with your settings
-nano env.env
+docker compose --profile metrics up -d influxdb
+docker exec influxdb influx auth create \
+  --org "$INFLUXDB_ORG" --write-bucket "$INFLUXDB_BUCKET" \
+  --description "telegraf + custom writers"
+# copy the token into .env as INFLUXDB_TOKEN, then recreate telegraf
 ```
 
-### Required Changes
+## 3. Declare targets
 
-1. **Database passwords**
-   - `MARIADB_ROOT_PASSWORD`
-   - `MARIADB_PASSWORD`
-   - `GRAFANA_PASSWORD`
-   - `GF_SECURITY_ADMIN_PASSWORD`
-
-2. **InfluxDB credentials**
-   - `DOCKER_INFLUXDB_INIT_PASSWORD`
-   - `DOCKER_INFLUXDB_INIT_ADMIN_TOKEN`
-
-3. **SNMP community**
-   - `LIBRENMS_SNMP_COMMUNITY`
-
-4. **SMTP relay** (optional)
-   - `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`
-
-5. **Tailscale exporter** (optional)
-   - `TAILSCALE_API_KEY` — generate at https://login.tailscale.com/admin/settings/keys
-   - `TAILSCALE_TAILNET` — your tailnet name (e.g., `your-name.ts.net`)
-
-## Step 3: Configure SNMP Devices
-
-LibreNMS will auto-discover devices on the network, but you can pre-configure SNMP community strings on your devices:
-
-### OpenWrt (Outdoor-AP, problem-child)
 ```bash
-uci set snmpd.@snmpd[0].community='your_community_string'
-uci commit snmpd
-/etc/init.d/snmpd restart
+cp prometheus/targets/nodes.yml.example prometheus/targets/nodes.yml
+cp prometheus/targets/blackbox.yml.example prometheus/targets/blackbox.yml
 ```
 
-### Dell N3048P
-```bash
-configure
-snmp-server community your_community_string ro
-end
-write memory
-```
+`nodes.yml` is a list of `host:9100` entries with optional labels. `blackbox.yml` is a
+list of URLs or `host:port` strings. Both are re-read automatically; no reload needed.
 
-### Flint4
-```bash
-uci set snmpd.@snmpd[0].community='your_community_string'
-uci commit snmpd
-/etc/init.d/snmpd restart
-```
-
-## Step 4: Deploy the Stack
+## 4. Start
 
 ```bash
-# Start all services
 docker compose up -d
-
-# Check status
 docker compose ps
-
-# View logs
-docker compose logs -f
 ```
 
-## Step 5: Initialize LibreNMS
+Expected: `prometheus`, `alertmanager`, `node_exporter`, `blackbox_exporter`, `loki`,
+`promtail`, `grafana` all `running` / `healthy`.
 
-1. Visit `http://docker2:8000` in your browser
-2. Complete the web installer:
-   - Database: use `db` as host, `librenms` as database name
-   - Create admin user
-   - Add your SNMP community string
-3. After install, add devices:
-   - Auto-discovery: Settings → Discovery → Discover
-   - Manual add: Devices → Add Device
-
-## Step 6: Configure Grafana
-
-1. Visit `http://docker2:3000`
-2. Login with admin / your `GF_SECURITY_ADMIN_PASSWORD`
-3. Add data sources:
-   - **Prometheus**: URL `http://prometheus:9090`
-   - **InfluxDB**: URL `http://influxdb:8086`, org `monitoring`, your token
-   - **Loki**: URL `http://loki:3100`
-
-## Step 7: Configure Uptime Kuma
-
-1. Visit `http://docker2:3001`
-2. Create admin account
-3. Add monitors for your services:
-   - HTTP: `http://librenms:8000`
-   - TCP: `db:3306`
-   - Ping: all hosts
-
-## Step 8: Verify Exporters
+## 5. Verify
 
 ```bash
-# Check all exporters are responding
-curl http://docker2:9100/metrics | head -5  # Node
-curl http://docker2:8080/metrics | head -5  # cAdvisor
-curl http://docker2:9121/metrics | head -5  # Redis
-curl http://docker2:9116/metrics | head -5  # SNMP
-curl http://docker2:9273/metrics | head -5  # Ping
-curl http://docker2:9256/metrics | head -5  # Process
-curl http://docker2:9430/metrics | head -5  # SpeedTest
-curl http://docker2:9184/metrics | head -5  # Tailscale
+curl -s localhost:9090/-/ready                  # Prometheus is ready
+curl -s localhost:9090/api/v1/targets | jq '.data.activeTargets[] | {job: .labels.job, health}'
+curl -s localhost:9093/-/ready                  # Alertmanager is ready
+curl -s localhost:3100/ready                    # Loki is ready
+curl -s localhost:9115/probe?target=https://example.com\&module=http_2xx | head
 ```
 
-## Step 9: Configure Alerting
+In Grafana, open **Nodes — overview**: the panels should populate within one or two
+scrape intervals (15s). If a panel is empty, check the target's health on
+<http://localhost:9090/targets> first — an empty panel is almost always a failed scrape.
 
-1. Edit `alertmanager/alertmanager.yml`
-2. Add your notification receivers:
-   - Email
-   - Discord webhook
-   - Gotify push URL
-3. Reload Alertmanager:
-   ```bash
-   docker compose exec alertmanager kill -HUP 1
-   ```
+## 6. Add a monitored host
 
-## Step 10: Import Grafana Dashboards
+1. Install `node_exporter` on the host (package, container, or binary).
+2. Verify it answers: `curl -s http://<host>:9100/metrics | head`.
+3. Add `<host>:9100` to `prometheus/targets/nodes.yml`.
+4. Within 15s the host appears in Prometheus and in the dashboard's *Node* selector.
 
-Recommended dashboards:
-- **Node Exporter Full**: ID `1860`
-- **cAdvisor**: ID `893`
-- **Redis**: ID `763`
-- **Prometheus Stats**: ID `2`
-- **Loki Logs**: ID `13757`
+## Common first-run problems
 
-Import via Grafana → Dashboards → Import → Enter ID.
+| Symptom | Cause |
+|---|---|
+| Target `DOWN` with "connection refused" | exporter not running, or bound to `127.0.0.1` only |
+| Target `DOWN` with "context deadline exceeded" | firewall between Prometheus and the exporter |
+| Grafana shows "datasource not found" | Grafana started before provisioning was mounted; `docker compose restart grafana` |
+| Loki has no entries | Promtail cannot read `/var/log` (permissions) or the journal socket is missing |
+| Alertmanager sends nothing | `ALERT_WEBHOOK_URL` unset, or no rule has fired — check `/alerts` in the Alertmanager UI |
 
-## Updating the Stack
+## Upgrading
+
+Versions are pinned in `.env`. Change a version, then:
 
 ```bash
-cd Monitoring
-git pull origin main
 docker compose pull
 docker compose up -d
 ```
 
-## Backup
-
-```bash
-# Backup all volumes
-docker compose down
-tar czf monitoring-backup.tar.gz \
-  /var/lib/docker/volumes/monitoring_db_data \
-  /var/lib/docker/volumes/monitoring_librenms_data \
-  /var/lib/docker/volumes/monitoring_prometheus_data \
-  /var/lib/docker/volumes/monitoring_alertmanager_data \
-  /var/lib/docker/volumes/monitoring_influxdb_data \
-  /var/lib/docker/volumes/monitoring_grafana_data \
-  /var/lib/docker/volumes/monitoring_loki_data \
-  /var/lib/docker/volumes/monitoring_uptime_kuma_data
-```
-
-## Next Steps
-
-- Configure SNMP on all network devices
-- Set up alert rules in `prometheus/rules/`
-- Customize Grafana dashboards
-- Add notification channels in Uptime Kuma
-- Review and tune alert thresholds
+Read the upstream release notes for Prometheus and Loki major versions: both have
+migrated storage formats across majors (Prometheus v3, Loki schema v13).

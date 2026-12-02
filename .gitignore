@@ -1,5 +1,25 @@
+# Local configuration and secrets
 .env
 *.env
+!.env.example
+
+# Real scrape targets and probe lists (personal addresses)
+prometheus/targets/*.yml
+!prometheus/targets/*.yml.example
+
+# Promtail positions
+promtail/positions/
+
+# Runtime data if bind-mounted instead of named volumes
+data/
+*.log
+
+# Scanner output
 bandit-results.json
 npm-audit.json
 pip-audit.json
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
